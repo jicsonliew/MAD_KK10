@@ -29,7 +29,7 @@ class ConnectivityObserver(context: Context) {
                 request,
                 object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
-                        _systemOnline.value = true
+                        _systemOnline.value = hasValidatedInternet(network)
                     }
 
                     override fun onLost(network: Network) {
@@ -42,6 +42,8 @@ class ConnectivityObserver(context: Context) {
                     ) {
                         _systemOnline.value = networkCapabilities.hasCapability(
                             NetworkCapabilities.NET_CAPABILITY_INTERNET
+                        ) && networkCapabilities.hasCapability(
+                            NetworkCapabilities.NET_CAPABILITY_VALIDATED
                         )
                     }
                 }
@@ -57,7 +59,12 @@ class ConnectivityObserver(context: Context) {
 
     private fun checkCurrentConnectivity(): Boolean {
         val activeNetwork = connectivityManager.activeNetwork ?: return false
-        val capabilities = connectivityManager.getNetworkCapabilities(activeNetwork) ?: return false
-        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        return hasValidatedInternet(activeNetwork)
+    }
+
+    private fun hasValidatedInternet(network: Network): Boolean {
+        val capabilities = connectivityManager.getNetworkCapabilities(network) ?: return false
+        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 }

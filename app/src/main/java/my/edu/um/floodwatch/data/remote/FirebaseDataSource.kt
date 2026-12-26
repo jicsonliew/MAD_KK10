@@ -8,6 +8,7 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Query
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -168,7 +169,7 @@ class FirebaseDataSource(
 
         val reportsListener = firestore.collection("reports")
             .orderBy("createdAt", Query.Direction.DESCENDING)
-            .addSnapshotListener { snapshot, error ->
+            .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
                 if (error != null) {
                     close(error)
                     return@addSnapshotListener
@@ -286,7 +287,7 @@ class FirebaseDataSource(
             aiVerificationSummary = "Community-submitted report. AI verification is not server-trusted.",
             createdAtEpochMs = createdAt,
             lastVerifiedEpochMs = lastVerified,
-            syncStatus = "SYNCED",
+            syncStatus = if (metadata.hasPendingWrites()) "PENDING" else "SYNCED",
             aiVerificationSource = "UNVERIFIED",
             photoIsDeviceLocal = getBoolean("photoIsDeviceLocal") == true,
             isDemoData = false

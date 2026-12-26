@@ -6,7 +6,7 @@ import {
   assertSucceeds,
   initializeTestEnvironment,
 } from "@firebase/rules-unit-testing";
-import { collection, doc, getDoc, getDocs, setDoc, updateDoc } from "firebase/firestore";
+import { collection, doc, getDoc, getDocs, onSnapshot, setDoc, updateDoc } from "firebase/firestore";
 
 const projectId = "demo-um-floodwatch";
 let testEnvironment;
@@ -50,6 +50,25 @@ function reportDocument(reportId, reporterUid, additions = {}) {
     lastVerifiedAt: timestamp,
     ...additions,
   };
+}
+
+function waitForSnapshot(reference, matches, timeoutMs = 5_000) {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      unsubscribe();
+      reject(new Error("Timed out waiting for the Firestore emulator snapshot"));
+    }, timeoutMs);
+    const unsubscribe = onSnapshot(reference, (snapshot) => {
+      if (!matches(snapshot)) return;
+      clearTimeout(timeout);
+      unsubscribe();
+      resolve(snapshot);
+    }, (error) => {
+      clearTimeout(timeout);
+      unsubscribe();
+      reject(error);
+    });
+  });
 }
 
 test("public can read campus reference data while writes are denied", async () => {
@@ -116,4 +135,37 @@ test("a verified user can write only their own single vote document", async () =
   ));
   const votes = await assertSucceeds(getDocs(collection(voterDb, "reports", reportId, "votes")));
   assert.equal(votes.size, 1, "switching a vote should update the same UID document");
+});
+
+test("two independent emulator clients receive report and vote changes in real time", async () => {
+  const authorUid = "realtime-author";
+  const subscriberUid = "realtime-subscriber";
+  const authorDb = testEnvironment.authenticatedContext(authorUid, {
+    email: "author@siswa.um.edu.my",
+    email_verified: true,
+  }).firestore();
+  const subscriberDb = testEnvironment.authenticatedContext(subscriberUid, {
+    email: "subscriber@siswa.um.edu.my",
+    email_verified: true,
+  }).firestore();
+  const reportId = "realtime-emulator-report";
+  const reportRef = doc(subscriberDb, "reports", reportId);
+  const reportReceived = waitForSnapshot(reportRef, (snapshot) => snapshot.exists());
+
+  await assertSucceeds(setDoc(
+    doc(authorDb, "reports", reportId),
+    reportDocument(reportId, authorUid),
+  ));
+  const receivedReport = await reportReceived;
+  assert.equal(receivedReport.data().reporterUid, authorUid);
+
+  const votesRef = collection(authorDb, "reports", reportId, "votes");
+  const voteReceived = waitForSnapshot(votesRef, (snapshot) => snapshot.size === 1);
+  await assertSucceeds(setDoc(doc(subscriberDb, "reports", reportId, "votes", subscriberUid), {
+    userId: subscriberUid,
+    voteType: "STILL_FLOODED",
+    updatedAt: new Date(),
+  }));
+  const receivedVote = await voteReceived;
+  assert.equal(receivedVote.docs[0].data().userId, subscriberUid);
 });

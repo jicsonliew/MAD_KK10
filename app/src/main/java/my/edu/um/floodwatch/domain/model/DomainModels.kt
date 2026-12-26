@@ -56,6 +56,7 @@ data class IncidentReport(
     val upvotesStillFlooded: Int,
     val clearVotes: Int,
     val isCleared: Boolean,
+    /** Device-local AI analysis. Firestore reports retain separate, unverified cloud metadata. */
     val aiVerified: Boolean,
     val aiEstimatedSeverityLabel: String,
     val aiConfidencePercent: Int,

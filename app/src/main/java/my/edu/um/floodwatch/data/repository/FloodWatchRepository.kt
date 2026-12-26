@@ -2,7 +2,10 @@ package my.edu.um.floodwatch.data.repository
 
 import android.net.Uri
 import android.os.SystemClock
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -12,6 +15,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import my.edu.um.floodwatch.ai.FloodAiEngine
 import my.edu.um.floodwatch.data.local.CampusZoneEntity
@@ -40,6 +45,7 @@ import my.edu.um.floodwatch.domain.model.WaterDepthLevel
 import my.edu.um.floodwatch.domain.model.ZoneCategory
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 
 internal fun chooseConfirmedSafeGate(
@@ -73,6 +79,15 @@ class FloodWatchRepository(
     private val profileDao = database.userProfileDao()
     private val pendingSyncDao = database.pendingSyncDao()
     private val reportVoteDao = database.reportVoteDao()
+    private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val notificationMonitorStarted = AtomicBoolean(false)
+
+    private val syncCoordinator = ConnectivitySyncCoordinator(
+        systemOnline = connectivityObserver.systemOnline,
+        simulatedOffline = connectivityObserver.simulatedOffline,
+        scope = repositoryScope,
+        flush = ::flushPendingSyncQueueUnlocked
+    )
 
     private val _benchmark = MutableStateFlow(BenchmarkTelemetry())
     val benchmark: StateFlow<BenchmarkTelemetry> = _benchmark.asStateFlow()
@@ -80,22 +95,22 @@ class FloodWatchRepository(
     private val _rainfallMmPerHr = MutableStateFlow(22.0)
     val rainfallMmPerHr: StateFlow<Double> = _rainfallMmPerHr.asStateFlow()
 
-    private val remoteReportsFlow: Flow<List<IncidentReport>> = firebaseDataSource
-        ?.observeReports()
-        ?.onEach { reports ->
-            if (reports.isNotEmpty()) {
-                reportDao.upsertReports(reports.map(IncidentReportEntity::fromDomain))
-            }
-        }
-        ?.catch { emit(emptyList()) }
-        ?: flowOf(emptyList())
+    private val remoteReportsFlow: Flow<List<IncidentReport>> = (
+        firebaseDataSource?.observeReports() ?: flowOf(emptyList())
+    )
+        .onEach(::persistRemoteReports)
+        .catch { emit(emptyList()) }
+        .shareIn(repositoryScope, SharingStarted.Eagerly, replay = 1)
 
     val reportsFlow: Flow<List<IncidentReport>> = combine(
         reportDao.observeAllReports(),
         remoteReportsFlow
     ) { local, remote ->
-        val remoteById = remote.associateBy(IncidentReport::id)
-        (local.map { it.toDomain() }.filterNot { it.id in remoteById } + remote)
+        val localReports = local.map { it.toDomain() }
+        val localById = localReports.associateBy(IncidentReport::id)
+        val remoteReports = remote.map { mergeRemoteReportWithLocalState(it, localById[it.id]) }
+        val remoteIds = remoteReports.mapTo(mutableSetOf(), IncidentReport::id)
+        (localReports.filterNot { it.id in remoteIds } + remoteReports)
             .sortedWith(compareBy<IncidentReport> { it.isCleared }.thenByDescending { it.lastVerifiedEpochMs })
     }
 
@@ -127,6 +142,38 @@ class FloodWatchRepository(
 
     val pendingSyncCountFlow: Flow<Int> = pendingSyncDao.observePendingCount()
 
+    private suspend fun persistRemoteReports(reports: List<IncidentReport>) {
+        if (reports.isEmpty()) return
+        val mergedReports = reports.map { remote ->
+            val local = reportDao.getReportById(remote.id)?.toDomain()
+            mergeRemoteReportWithLocalState(remote, local)
+        }
+        reportDao.upsertReports(mergedReports.map(IncidentReportEntity::fromDomain))
+    }
+
+    private fun startRemoteUnsafeZoneNotificationMonitor() {
+        if (firebaseDataSource == null || !notificationMonitorStarted.compareAndSet(false, true)) return
+        val tracker = RemoteUnsafeTransitionTracker()
+        repositoryScope.launch {
+            combine(
+                remoteReportsFlow,
+                zoneDao.observeAllZones().map { entities -> entities.map { it.toDomain() } },
+                userProfileFlow
+            ) { reports, zones, profile -> Triple(reports, zones, profile) }
+                .collect { (reports, zones, profile) ->
+                    val newlyUnsafeSubscribedZones = tracker.update(
+                        reports = reports,
+                        baseZones = zones,
+                        subscribedZoneIds = profile.subscribedZoneIds,
+                        commuteMode = profile.commuteMode
+                    )
+                    if (newlyUnsafeSubscribedZones.isNotEmpty()) {
+                        notificationHelper.sendUnsafeZoneAlert(newlyUnsafeSubscribedZones)
+                    }
+                }
+        }
+    }
+
     /** Measures Room bootstrap and separate local database reads. It does not measure Compose rendering. */
     suspend fun initializeAndMeasureStartup() = withContext(Dispatchers.IO) {
         val t0 = SystemClock.elapsedRealtime()
@@ -156,6 +203,7 @@ class FloodWatchRepository(
             )
         }
         authRepository.bootstrapAuthStore()
+        startRemoteUnsafeZoneNotificationMonitor()
 
         val tRoomReady = SystemClock.elapsedRealtime()
         val zones = zoneDao.getAllZonesOnce()
@@ -196,7 +244,9 @@ class FloodWatchRepository(
         }
     }
 
-    suspend fun flushPendingSyncQueue(): Int = withContext(Dispatchers.IO) {
+    suspend fun flushPendingSyncQueue(): Int = syncCoordinator.flushNow()
+
+    private suspend fun flushPendingSyncQueueUnlocked(): Int = withContext(Dispatchers.IO) {
         if (!connectivityObserver.isEffectivelyOnline() || firebaseDataSource == null) return@withContext 0
         val pending = pendingSyncDao.getPendingOperations()
         if (pending.isEmpty()) return@withContext 0

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Shield frame (UM Gold) -->
+    <path
+        android:fillColor="#F4B400"
+        android:pathData="M54,22 L80,32 L80,53 C80,70 69,82 54,88 C39,82 28,70 28,53 L28,32 Z" />
+    <!-- Inner shield (UM Navy) -->
+    <path
+        android:fillColor="#0A1B3A"
+        android:pathData="M54,27 L75,35 L75,52 C75,66 66,77 54,82 C42,77 33,66 33,52 L33,35 Z" />
+    <!-- Flood waves (Cyan/White) -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M37,58 C42,53 47,63 54,58 C61,53 66,63 71,58 L71,65 C66,70 61,60 54,65 C47,70 42,60 37,65 Z" />
+    <!-- Warning droplet / beacon -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,36 C54,36 62,45 62,50 C62,54.4 58.4,58 54,58 C49.6,58 46,54.4 46,50 C46,45 54,36 54,36 Z" />
+</vector>

@@ -62,7 +62,10 @@ data class IncidentReport(
     val aiVerificationSummary: String,
     val createdAtEpochMs: Long,
     val lastVerifiedEpochMs: Long,
-    val syncStatus: String = "SYNCED"
+    val syncStatus: String = "SYNCED",
+    val aiVerificationSource: String = "UNVERIFIED",
+    val photoIsDeviceLocal: Boolean = false,
+    val isDemoData: Boolean = false
 ) {
     val passability: PassabilityBreakdown
         get() = if (isCleared) {
@@ -89,7 +92,10 @@ data class AuthSession(
     val accessToken: String,
     val refreshToken: String,
     val issuedAtEpochMs: Long,
-    val expiresAtEpochMs: Long
+    val expiresAtEpochMs: Long,
+    val isEmailVerified: Boolean = false,
+    val isFirebaseUser: Boolean = false,
+    val isDemoAccount: Boolean = false
 ) {
     val tokenPreview: String
         get() = if (accessToken.length > 22) {
@@ -109,7 +115,9 @@ data class UserProfile(
     val role: UserRole,
     val isLoggedIn: Boolean,
     val commuteMode: CommuteMode,
-    val subscribedZoneIds: Set<String>
+    val subscribedZoneIds: Set<String>,
+    val isEmailVerified: Boolean = false,
+    val isDemoAccount: Boolean = false
 )
 
 data class AiVisionVerificationResult(
@@ -119,7 +127,8 @@ data class AiVisionVerificationResult(
     val confidencePercent: Int,
     val summaryBadgeText: String,
     val technicalReasoning: String,
-    val usedLiveGeminiApi: Boolean
+    val usedLiveGeminiApi: Boolean,
+    val verificationSource: String = if (usedLiveGeminiApi) "GEMINI_API" else "LOCAL_HEURISTIC"
 )
 
 data class ChatMessage(
@@ -152,8 +161,8 @@ data class DetourRecommendation(
 )
 
 data class BenchmarkTelemetry(
-    val startupRoomLoadMs: Long = 0L,
-    val mapRenderReadyMs: Long = 0L,
+    val startupInitializationMs: Long = 0L,
+    val mapDataQueryMs: Long = 0L,
     val feedQueryMs: Long = 0L,
     val cachedZonesCount: Int = 0,
     val cachedReportsCount: Int = 0,

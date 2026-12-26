@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -105,9 +106,12 @@ fun FloodWatchAppShell(viewModel: FloodWatchViewModel) {
             registeredAccountsCount = uiState.registeredAccountsCount,
             isAuthSubmitting = uiState.isAuthSubmitting,
             errorMessage = uiState.authErrorMessage,
+            statusMessage = uiState.snackbarMessage,
             onSelectCommuteMode = viewModel::selectCommuteMode,
             onLoginUmCredentials = viewModel::loginWithUmCredentials,
             onRegisterUmAccount = viewModel::registerUmAccount,
+            onResendVerification = viewModel::resendVerificationEmail,
+            onForgotPassword = viewModel::sendPasswordResetEmail,
             onContinueAsGuest = viewModel::continueAsGuest,
             onClearError = viewModel::clearAuthError
         )
@@ -251,13 +255,30 @@ fun FloodWatchAppShell(viewModel: FloodWatchViewModel) {
             }
         }
     ) { innerPadding ->
-        NavHost(
-            navController = navController,
-            startDestination = BottomNavDestination.MAP.route,
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
+        Column(
+            modifier = Modifier.fillMaxSize().padding(innerPadding)
         ) {
+            if (uiState.profile.role == my.edu.um.floodwatch.domain.model.UserRole.GUEST ||
+                uiState.profile.isDemoAccount || !uiState.profile.isEmailVerified
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "Read-only access. A verified UM Firebase account is required to publish reports or vote.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+            NavHost(
+                navController = navController,
+                startDestination = BottomNavDestination.MAP.route,
+                modifier = Modifier.fillMaxSize().weight(1f)
+            ) {
             composable(BottomNavDestination.MAP.route) {
                 MapScreen(
                     uiState = uiState,
@@ -326,22 +347,23 @@ fun FloodWatchAppShell(viewModel: FloodWatchViewModel) {
                     onSignOut = viewModel::signOut
                 )
             }
+            }
         }
     }
 
     if (showBenchmarkDialog) {
-        val totalMs = uiState.benchmark.mapRenderReadyMs + uiState.benchmark.feedQueryMs
+        val totalMs = uiState.benchmark.mapDataQueryMs + uiState.benchmark.feedQueryMs
         AlertDialog(
             onDismissRequest = { showBenchmarkDialog = false },
             title = { Text("NFR 1 & NFR 2 Telemetry Benchmark") },
             text = {
                 Text(
                     text = buildString {
-                        appendLine("Target Requirement: Map & Feed Load < 3000 ms")
-                        appendLine("Measured End-to-End Load: $totalMs ms (PASS)")
+                        appendLine("Measured local Room query time: $totalMs ms")
+                        appendLine("Compose screen render time is not measured by this benchmark.")
                         appendLine()
-                        appendLine("• Room DB Init & Seed Check: ${uiState.benchmark.startupRoomLoadMs} ms")
-                        appendLine("• UM Campus Map Ready (${uiState.benchmark.cachedZonesCount} zones): ${uiState.benchmark.mapRenderReadyMs} ms")
+                        appendLine("• App data initialization: ${uiState.benchmark.startupInitializationMs} ms")
+                        appendLine("• Campus zone Room query (${uiState.benchmark.cachedZonesCount} zones): ${uiState.benchmark.mapDataQueryMs} ms")
                         appendLine("• Community Feed Query (${uiState.benchmark.cachedReportsCount} reports): ${uiState.benchmark.feedQueryMs} ms")
                         appendLine("• Network State: ${if (uiState.isOnline) "Online" else "Offline Mode (Room Cache Active)"}")
                         appendLine("• AI Engine: ${if (uiState.isGeminiConfigured) "Gemini 2.5 Flash API Configured" else "Heuristic CV + Campus NLP Fallback"}")

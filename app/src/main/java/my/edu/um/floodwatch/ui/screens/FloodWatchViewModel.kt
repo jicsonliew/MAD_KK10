@@ -36,7 +36,7 @@ data class FloodWatchUiState(
     val activeSession: AuthSession? = null,
     val registeredAccountsCount: Int = 2,
     val pendingSyncCount: Int = 0,
-    val isRemoteBackendConfigured: Boolean = false,
+    val isFirebaseConfigured: Boolean = false,
     val isAuthSubmitting: Boolean = false,
     val zones: List<CampusZone> = emptyList(),
     val reports: List<IncidentReport> = emptyList(),
@@ -172,7 +172,7 @@ class FloodWatchViewModel(
             activeSession = session,
             registeredAccountsCount = accountCount,
             pendingSyncCount = pendingSync,
-            isRemoteBackendConfigured = repository.authRepository.isRemoteBackendConfigured,
+            isFirebaseConfigured = repository.authRepository.isFirebaseConfigured,
             isAuthSubmitting = local.isAuthSubmitting,
             zones = zones,
             reports = reports,
@@ -205,7 +205,7 @@ class FloodWatchViewModel(
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = FloodWatchUiState(
             isGeminiConfigured = repository.aiEngine.isGeminiKeyConfigured,
-            isRemoteBackendConfigured = repository.authRepository.isRemoteBackendConfigured
+            isFirebaseConfigured = repository.authRepository.isFirebaseConfigured
         )
     )
 
@@ -218,7 +218,7 @@ class FloodWatchViewModel(
         }
     }
 
-    // === Module 1: Cryptographic Authentication, Registration & Account Security ===
+    // === Firebase Authentication, registration, recovery and local demo access ===
     fun loginWithUmCredentials(email: String, password: String) {
         viewModelScope.launch {
             localState.update { it.copy(isAuthSubmitting = true, authErrorMessage = null) }
@@ -272,10 +272,9 @@ class FloodWatchViewModel(
                         it.copy(
                             isAuthSubmitting = false,
                             authErrorMessage = null,
-                            snackbarMessage = "Registered & signed in as ${profile.displayName} (${profile.matricOrStaffId})"
+                            snackbarMessage = "Verification email sent to ${profile.email}. Verify it, then sign in to publish or vote."
                         )
                     }
-                    refreshStormSummary()
                 },
                 onFailure = { err ->
                     localState.update {
@@ -289,6 +288,40 @@ class FloodWatchViewModel(
         }
     }
 
+    fun resendVerificationEmail(email: String, password: String) {
+        viewModelScope.launch {
+            localState.update { it.copy(isAuthSubmitting = true, authErrorMessage = null) }
+            val result = repository.authRepository.resendVerificationEmail(email, password)
+            result.fold(
+                onSuccess = {
+                    localState.update {
+                        it.copy(isAuthSubmitting = false, snackbarMessage = "If this UM account is unverified, Firebase has sent a verification link.")
+                    }
+                },
+                onFailure = { error ->
+                    localState.update { it.copy(isAuthSubmitting = false, authErrorMessage = error.message) }
+                }
+            )
+        }
+    }
+
+    fun sendPasswordResetEmail(email: String) {
+        viewModelScope.launch {
+            localState.update { it.copy(isAuthSubmitting = true, authErrorMessage = null) }
+            val result = repository.authRepository.sendPasswordResetEmail(email)
+            result.fold(
+                onSuccess = {
+                    localState.update {
+                        it.copy(isAuthSubmitting = false, snackbarMessage = "If a Firebase account exists for this UM address, a password reset link has been sent.")
+                    }
+                },
+                onFailure = { error ->
+                    localState.update { it.copy(isAuthSubmitting = false, authErrorMessage = error.message) }
+                }
+            )
+        }
+    }
+
     fun continueAsGuest() {
         viewModelScope.launch {
             val preferredMode = uiState.value.profile.commuteMode
@@ -296,7 +329,7 @@ class FloodWatchViewModel(
             localState.update {
                 it.copy(
                     authErrorMessage = null,
-                    snackbarMessage = "Guest Visitor session issued • Full campus flood alerts active"
+                    snackbarMessage = "Guest mode is read-only. Sign in with a verified UM account to publish or vote."
                 )
             }
         }
@@ -319,7 +352,7 @@ class FloodWatchViewModel(
                     localState.update {
                         it.copy(
                             passwordChangeError = null,
-                            snackbarMessage = "Password hash & JWT session token rotated successfully"
+                            snackbarMessage = "Firebase password updated successfully."
                         )
                     }
                     onSuccess()
@@ -421,43 +454,57 @@ class FloodWatchViewModel(
     ) {
         viewModelScope.launch {
             val preverified = localState.value.activePhotoVerification
-            val report = repository.submitIncidentReport(
-                zoneId = zoneId,
-                hazardType = hazardType,
-                waterDepthLevel = waterDepthLevel,
-                description = description,
-                photoUri = photoUri,
-                precomputedAiResult = preverified
-            )
-            localState.update {
-                it.copy(
-                    activePhotoVerification = null,
-                    snackbarMessage = if (report.syncStatus == "QUEUED_OFFLINE") {
-                        "Saved offline in Room & queued for sync (${report.zoneName})"
-                    } else {
-                        "Report published for ${report.zoneName} (AI ${report.aiConfidencePercent}% verified)"
-                    }
+            val result = runCatching {
+                repository.submitIncidentReport(
+                    zoneId = zoneId,
+                    hazardType = hazardType,
+                    waterDepthLevel = waterDepthLevel,
+                    description = description,
+                    photoUri = photoUri,
+                    precomputedAiResult = preverified
                 )
             }
-            refreshStormSummary()
-            onCompleted()
+            result.fold(
+                onSuccess = { report ->
+                    val aiStatus = when (report.aiVerificationSource) {
+                        "GEMINI_API" -> "Gemini API analyzed the photo on this device"
+                        "LOCAL_HEURISTIC" -> "local photo heuristic used"
+                        else -> "AI verification unavailable"
+                    }
+                    localState.update {
+                        it.copy(
+                            activePhotoVerification = null,
+                            snackbarMessage = if (report.syncStatus == "SYNCED") {
+                                "Shared report confirmed by Firestore (${report.zoneName}). $aiStatus."
+                            } else {
+                                "Saved in Room as pending sync (${report.zoneName}). $aiStatus."
+                            }
+                        )
+                    }
+                    refreshStormSummary()
+                    onCompleted()
+                },
+                onFailure = { error ->
+                    localState.update { it.copy(snackbarMessage = error.message ?: "Report could not be submitted.") }
+                }
+            )
         }
     }
 
     fun upvoteReportStillFlooded(reportId: String) {
         viewModelScope.launch {
-            repository.upvoteStillFlooded(reportId)
+            val accepted = repository.upvoteStillFlooded(reportId)
             localState.update {
-                it.copy(snackbarMessage = "Confirmed 'Still Flooded' • Freshness timestamp updated")
+                it.copy(snackbarMessage = if (accepted) "Still Flooded vote saved and syncing." else "Only a verified UM account can vote. Guest and demo sessions are read-only.")
             }
         }
     }
 
     fun markReportCleared(reportId: String) {
         viewModelScope.launch {
-            repository.markReportAsCleared(reportId)
+            val accepted = repository.markReportAsCleared(reportId)
             localState.update {
-                it.copy(snackbarMessage = "Marked as Cleared • Campus map status refreshed")
+                it.copy(snackbarMessage = if (accepted) "Clear vote saved. The report clears after 3 clear votes exceed Still Flooded votes." else "Only a verified UM account can vote. Guest and demo sessions are read-only.")
             }
             refreshStormSummary()
         }

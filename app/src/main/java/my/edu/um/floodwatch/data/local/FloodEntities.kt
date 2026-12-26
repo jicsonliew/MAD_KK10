@@ -109,7 +109,10 @@ data class IncidentReportEntity(
     val aiVerificationSummary: String,
     val createdAtEpochMs: Long,
     val lastVerifiedEpochMs: Long,
-    val syncStatus: String = "SYNCED"
+    val syncStatus: String = "SYNCED",
+    val aiVerificationSource: String = "UNVERIFIED",
+    val photoIsDeviceLocal: Boolean = false,
+    val isDemoData: Boolean = false
 ) {
     fun toDomain(): IncidentReport = IncidentReport(
         id = id,
@@ -133,7 +136,10 @@ data class IncidentReportEntity(
         aiVerificationSummary = aiVerificationSummary,
         createdAtEpochMs = createdAtEpochMs,
         lastVerifiedEpochMs = lastVerifiedEpochMs,
-        syncStatus = syncStatus
+        syncStatus = syncStatus,
+        aiVerificationSource = aiVerificationSource,
+        photoIsDeviceLocal = photoIsDeviceLocal,
+        isDemoData = isDemoData
     )
 
     companion object {
@@ -159,10 +165,21 @@ data class IncidentReportEntity(
             aiVerificationSummary = report.aiVerificationSummary,
             createdAtEpochMs = report.createdAtEpochMs,
             lastVerifiedEpochMs = report.lastVerifiedEpochMs,
-            syncStatus = report.syncStatus
+            syncStatus = report.syncStatus,
+            aiVerificationSource = report.aiVerificationSource,
+            photoIsDeviceLocal = report.photoIsDeviceLocal,
+            isDemoData = report.isDemoData
         )
     }
 }
+
+@Entity(tableName = "report_votes", primaryKeys = ["reportId", "userId"])
+data class ReportVoteEntity(
+    val reportId: String,
+    val userId: String,
+    val voteType: String,
+    val updatedAtEpochMs: Long
+)
 
 @Entity(tableName = "emergency_contacts")
 data class EmergencyContactEntity(
@@ -198,7 +215,7 @@ data class EmergencyContactEntity(
 }
 
 /**
- * Multi-user authenticated account store backed by PBKDF2-HMAC-SHA256 password hashes & per-user salt.
+ * Local-only seeded demo account store. Production credentials are managed by Firebase Authentication.
  */
 @Entity(
     tableName = "user_accounts",
@@ -250,7 +267,9 @@ data class UserProfileEntity(
     val role: String,
     val isLoggedIn: Boolean,
     val commuteMode: String,
-    val subscribedZoneIdsCsv: String
+    val subscribedZoneIdsCsv: String,
+    val isEmailVerified: Boolean = false,
+    val isDemoAccount: Boolean = false
 ) {
     fun toDomain(): UserProfile = UserProfile(
         id = id,
@@ -266,7 +285,9 @@ data class UserProfileEntity(
             .split(",")
             .map { it.trim() }
             .filter { it.isNotEmpty() }
-            .toSet()
+            .toSet(),
+        isEmailVerified = isEmailVerified,
+        isDemoAccount = isDemoAccount
     )
 
     companion object {
@@ -280,7 +301,9 @@ data class UserProfileEntity(
             role = profile.role.name,
             isLoggedIn = profile.isLoggedIn,
             commuteMode = profile.commuteMode.name,
-            subscribedZoneIdsCsv = profile.subscribedZoneIds.joinToString(",")
+            subscribedZoneIdsCsv = profile.subscribedZoneIds.joinToString(","),
+            isEmailVerified = profile.isEmailVerified,
+            isDemoAccount = profile.isDemoAccount
         )
     }
 }

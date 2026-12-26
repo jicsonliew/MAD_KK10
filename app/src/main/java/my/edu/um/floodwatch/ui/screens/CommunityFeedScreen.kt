@@ -110,6 +110,7 @@ fun CommunityFeedScreen(
     onClearPhotoVerification: () -> Unit,
     onSubmitReport: (String, HazardType, WaterDepthLevel, String, Uri?) -> Unit
 ) {
+    val canContribute = uiState.profile.isLoggedIn && uiState.profile.isEmailVerified && !uiState.profile.isDemoAccount
     var showReportSheet by rememberSaveable { mutableStateOf(false) }
     var preselectedZoneId by rememberSaveable {
         mutableStateOf(uiState.selectedZoneId ?: "gate_kl")
@@ -200,25 +201,28 @@ fun CommunityFeedScreen(
                     report = report,
                     activeCommuteMode = uiState.profile.commuteMode,
                     isSubscribedZone = uiState.profile.subscribedZoneIds.contains(report.zoneId),
+                    canContribute = canContribute,
                     onUpvoteStillFlooded = { onUpvoteStillFlooded(report.id) },
                     onMarkAsCleared = { onMarkAsCleared(report.id) }
                 )
             }
         }
 
-        ExtendedFloatingActionButton(
-            onClick = {
-                onClearPhotoVerification()
-                showReportSheet = true
-            },
-            containerColor = UmNavyPrimary,
-            contentColor = Color.White,
-            icon = { Icon(Icons.Filled.AddAPhoto, contentDescription = null) },
-            text = { Text("Report Flood / Hazard") },
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(16.dp)
-        )
+        if (canContribute) {
+            ExtendedFloatingActionButton(
+                onClick = {
+                    onClearPhotoVerification()
+                    showReportSheet = true
+                },
+                containerColor = UmNavyPrimary,
+                contentColor = Color.White,
+                icon = { Icon(Icons.Filled.AddAPhoto, contentDescription = null) },
+                text = { Text("Report Flood / Hazard") },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp)
+            )
+        }
     }
 
     if (showReportSheet) {
@@ -248,6 +252,7 @@ private fun IncidentReportCard(
     report: IncidentReport,
     activeCommuteMode: CommuteMode,
     isSubscribedZone: Boolean,
+    canContribute: Boolean,
     onUpvoteStillFlooded: () -> Unit,
     onMarkAsCleared: () -> Unit
 ) {
@@ -301,7 +306,7 @@ private fun IncidentReportCard(
                         }
                     }
                     Text(
-                        text = "${report.reporterName} (${report.reporterBadge}) • Verified ${formatRelativeMinutes(report.lastVerifiedEpochMs)}",
+                        text = "${report.reporterName} (${report.reporterBadge}) • Updated ${formatRelativeMinutes(report.lastVerifiedEpochMs)}",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -319,6 +324,27 @@ private fun IncidentReportCard(
                     confidencePercent = report.aiConfidencePercent,
                     severityLabel = if (report.isCleared) "Cleared by Community" else report.aiEstimatedSeverityLabel
                 )
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = when (report.aiVerificationSource) {
+                            "GEMINI_API" -> "Gemini API · client-side"
+                            "LOCAL_HEURISTIC" -> "Local heuristic"
+                            "DEMO_DATA" -> "Demo data"
+                            else -> "Unverified"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                    )
+                }
+                if (report.isDemoData) {
+                    Surface(color = Color(0xFFFFF1D6), shape = RoundedCornerShape(8.dp)) {
+                        Text("DEMO", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp))
+                    }
+                }
                 if (report.syncStatus == "QUEUED_OFFLINE") {
                     Surface(
                         color = Color(0xFFFEF3C7),
@@ -333,15 +359,27 @@ private fun IncidentReportCard(
                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
                         )
                     }
+                } else if (report.syncStatus == "PENDING") {
+                    Surface(color = Color(0xFFFFF1D6), shape = RoundedCornerShape(8.dp)) {
+                        Text("PENDING SYNC", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp))
+                    }
                 }
             }
 
-            ReportPhotoPreview(
-                photoUri = report.photoUri,
-                hazardType = report.hazardType,
-                waterDepthCm = if (report.isCleared) 2 else report.estimatedDepthCm,
-                zoneName = report.zoneName
-            )
+            if (report.photoIsDeviceLocal && report.photoUri == null) {
+                Text(
+                    text = "Photo is stored only on the reporter's device and is unavailable here.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                ReportPhotoPreview(
+                    photoUri = report.photoUri,
+                    hazardType = report.hazardType,
+                    waterDepthCm = if (report.isCleared) 2 else report.estimatedDepthCm,
+                    zoneName = report.zoneName
+                )
+            }
 
             Text(
                 text = report.description,
@@ -368,7 +406,7 @@ private fun IncidentReportCard(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "RESOLVED: Marked as Cleared by UM Community (${report.clearVotes} confirmation).",
+                        text = "RESOLVED: ${report.clearVotes} clear votes exceeded Still Flooded votes.",
                         style = MaterialTheme.typography.labelMedium,
                         color = SafeGreenText,
                         modifier = Modifier.padding(9.dp)
@@ -383,6 +421,7 @@ private fun IncidentReportCard(
             ) {
                 Button(
                     onClick = onUpvoteStillFlooded,
+                    enabled = canContribute,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = UmNavyPrimary,
                         contentColor = Color.White
@@ -404,7 +443,7 @@ private fun IncidentReportCard(
 
                 OutlinedButton(
                     onClick = onMarkAsCleared,
-                    enabled = !report.isCleared,
+                    enabled = canContribute && !report.isCleared,
                     border = BorderStroke(1.dp, SafeGreenBorder),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.weight(1f)

@@ -67,7 +67,6 @@ import my.edu.um.floodwatch.ui.theme.UmNavyPrimary
 import my.edu.um.floodwatch.ui.theme.UnsafeRedBg
 import my.edu.um.floodwatch.ui.theme.UnsafeRedBorder
 import my.edu.um.floodwatch.ui.theme.UnsafeRedText
-import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
@@ -187,7 +186,7 @@ fun ProfileSettingsScreen(
                     }
                 }
 
-                // Active JWT Session & Backend Security Telemetry Strip
+                // Authentication and local sync telemetry
                 Surface(
                     color = Color(0x1FFFFFFF),
                     shape = RoundedCornerShape(10.dp),
@@ -206,23 +205,25 @@ fun ProfileSettingsScreen(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "Backend Auth: PBKDF2-HMAC-SHA256 (65,536 iter) + HS256 Bearer JWT",
+                                text = "Backend Auth: Firebase Email/Password with verified UM email",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = UmGoldAccent
                             )
                         }
                         val session = uiState.activeSession
                         if (session != null) {
-                            val expStr = SimpleDateFormat("dd MMM HH:mm", Locale.getDefault())
-                                .format(Date(session.expiresAtEpochMs))
                             Text(
-                                text = "Token: ${session.tokenPreview} • Expires: $expStr",
+                                text = when {
+                                    session.isFirebaseUser -> "Firebase manages the authenticated session token."
+                                    session.isDemoAccount -> "Local demo account • read-only session"
+                                    else -> "Guest visitor • read-only session"
+                                },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = Color(0xFFE2E8F0)
                             )
                         }
                         Text(
-                            text = "Accounts in Room Store: ${uiState.registeredAccountsCount} • Outbox Queue: ${uiState.pendingSyncCount} pending",
+                            text = "Local demo profiles: ${uiState.registeredAccountsCount} • Outbox Queue: ${uiState.pendingSyncCount} pending",
                             style = MaterialTheme.typography.bodyMedium,
                             color = Color(0xFFCBD5E1)
                         )
@@ -426,7 +427,7 @@ fun ProfileSettingsScreen(
                 HorizontalDivider()
 
                 // NFR 1: Performance < 3000ms Benchmark Telemetry Drawer/Card
-                val totalLoadMs = uiState.benchmark.mapRenderReadyMs + uiState.benchmark.feedQueryMs
+                val totalLoadMs = uiState.benchmark.mapDataQueryMs + uiState.benchmark.feedQueryMs
                 Surface(
                     color = SafeGreenBg,
                     border = BorderStroke(1.dp, SafeGreenBorder),
@@ -443,7 +444,7 @@ fun ProfileSettingsScreen(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "NFR 1 Benchmark Proof: ${totalLoadMs} ms (< 3000 ms Target PASS)",
+                                text = "Room query time: ${totalLoadMs} ms",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = SafeGreenText,
                                 fontWeight = FontWeight.ExtraBold
@@ -451,10 +452,10 @@ fun ProfileSettingsScreen(
                         }
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "• Room DB + PBKDF2 Auth Bootstrap: ${uiState.benchmark.startupRoomLoadMs} ms\n" +
-                                "• Map Pin Query (${uiState.benchmark.cachedZonesCount} UM zones): ${uiState.benchmark.mapRenderReadyMs} ms\n" +
+                            text = "• App data initialization: ${uiState.benchmark.startupInitializationMs} ms\n" +
+                                "• Campus zone Room query (${uiState.benchmark.cachedZonesCount} UM zones): ${uiState.benchmark.mapDataQueryMs} ms\n" +
                                 "• Community Feed Query (${uiState.benchmark.cachedReportsCount} reports): ${uiState.benchmark.feedQueryMs} ms\n" +
-                                "• Backend Engine: ${if (uiState.isRemoteBackendConfigured) "Remote REST API + Room Outbox" else "Local Cryptographic Room Auth + Sync Outbox"}",
+                                "• Data services: ${if (uiState.isFirebaseConfigured) "Firebase Auth + Firestore with Room outbox" else "Local demo and Room only"}",
                             style = MaterialTheme.typography.bodyMedium,
                             color = SafeGreenText
                         )
@@ -552,7 +553,7 @@ private fun ChangePasswordDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Verifies your current password against PBKDF2-HMAC-SHA256 and rotates your salt & Bearer JWT.",
+                    text = "Firebase verifies your current password again before changing the account password.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

@@ -20,8 +20,12 @@ class SessionTokenManager(context: Context) {
         private const val KEY_REFRESH_TOKEN = "refresh_token"
         private const val KEY_ISSUED_AT = "issued_at_ms"
         private const val KEY_EXPIRES_AT = "expires_at_ms"
+        private const val KEY_EMAIL_VERIFIED = "email_verified"
+        private const val KEY_IS_FIREBASE = "is_firebase_user"
+        private const val KEY_IS_DEMO = "is_demo_account"
 
         private const val TOKEN_TTL_MS = 7L * 24L * 60L * 60L * 1000L // 7 days
+        private const val FIREBASE_MANAGED_SESSION_MARKER = "firebase-auth-managed"
     }
 
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -40,19 +44,30 @@ class SessionTokenManager(context: Context) {
         email: String,
         role: UserRole,
         remoteAccessToken: String? = null,
-        remoteRefreshToken: String? = null
+        remoteRefreshToken: String? = null,
+        isEmailVerified: Boolean = false,
+        isFirebaseUser: Boolean = false,
+        isDemoAccount: Boolean = false
     ): AuthSession {
         val now = System.currentTimeMillis()
         val expiresAt = now + TOKEN_TTL_MS
-        val accessToken = remoteAccessToken ?: PasswordHasher.generateSignedToken(
-            userId = userId,
-            email = email,
-            role = role,
-            issuedAtMs = now,
-            expiresAtMs = expiresAt,
-            signingSecret = signingSecret
-        )
-        val refreshToken = remoteRefreshToken ?: "um_rt_${UUID.randomUUID().toString().replace("-", "")}"
+        val accessToken = remoteAccessToken ?: if (isFirebaseUser) {
+            FIREBASE_MANAGED_SESSION_MARKER
+        } else {
+            PasswordHasher.generateSignedToken(
+                userId = userId,
+                email = email,
+                role = role,
+                issuedAtMs = now,
+                expiresAtMs = expiresAt,
+                signingSecret = signingSecret
+            )
+        }
+        val refreshToken = remoteRefreshToken ?: if (isFirebaseUser) {
+            ""
+        } else {
+            "um_rt_" + UUID.randomUUID().toString().replace("-", "")
+        }
 
         val session = AuthSession(
             userId = userId,
@@ -61,7 +76,10 @@ class SessionTokenManager(context: Context) {
             accessToken = accessToken,
             refreshToken = refreshToken,
             issuedAtEpochMs = now,
-            expiresAtEpochMs = expiresAt
+            expiresAtEpochMs = expiresAt,
+            isEmailVerified = isEmailVerified,
+            isFirebaseUser = isFirebaseUser,
+            isDemoAccount = isDemoAccount
         )
         persistSession(session)
         _sessionFlow.value = session
@@ -70,6 +88,7 @@ class SessionTokenManager(context: Context) {
 
     fun currentValidBearerToken(): String? {
         val current = _sessionFlow.value ?: return null
+        if (current.isFirebaseUser) return null
         if (current.expiresAtEpochMs <= System.currentTimeMillis()) {
             // Auto-rotate expired local session if refresh token is present
             if (current.refreshToken.isNotBlank()) {
@@ -90,6 +109,9 @@ class SessionTokenManager(context: Context) {
             .remove(KEY_REFRESH_TOKEN)
             .remove(KEY_ISSUED_AT)
             .remove(KEY_EXPIRES_AT)
+            .remove(KEY_EMAIL_VERIFIED)
+            .remove(KEY_IS_FIREBASE)
+            .remove(KEY_IS_DEMO)
             .apply()
         _sessionFlow.value = null
     }
@@ -103,6 +125,9 @@ class SessionTokenManager(context: Context) {
             .putString(KEY_REFRESH_TOKEN, session.refreshToken)
             .putLong(KEY_ISSUED_AT, session.issuedAtEpochMs)
             .putLong(KEY_EXPIRES_AT, session.expiresAtEpochMs)
+            .putBoolean(KEY_EMAIL_VERIFIED, session.isEmailVerified)
+            .putBoolean(KEY_IS_FIREBASE, session.isFirebaseUser)
+            .putBoolean(KEY_IS_DEMO, session.isDemoAccount)
             .apply()
     }
 
@@ -124,7 +149,11 @@ class SessionTokenManager(context: Context) {
             accessToken = accessToken,
             refreshToken = refreshToken,
             issuedAtEpochMs = issuedAt,
-            expiresAtEpochMs = expiresAt
+            expiresAtEpochMs = expiresAt,
+            isEmailVerified = prefs.getBoolean(KEY_EMAIL_VERIFIED, false),
+            isFirebaseUser = prefs.getBoolean(KEY_IS_FIREBASE, false),
+            isDemoAccount = prefs.getBoolean(KEY_IS_DEMO, false)
         )
     }
+
 }

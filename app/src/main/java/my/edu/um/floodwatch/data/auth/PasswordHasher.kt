@@ -91,9 +91,7 @@ object PasswordHasher {
         return Result.success(Unit)
     }
 
-    /**
-     * Generates a compact signed JWT-like Bearer token signed with HMAC-SHA256.
-     */
+    /** Generates the local-only session token used by guest and seeded demo sessions. */
     fun generateSignedToken(
         userId: String,
         email: String,

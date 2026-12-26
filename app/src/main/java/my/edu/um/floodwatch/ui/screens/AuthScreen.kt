@@ -47,6 +47,7 @@ import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -79,6 +80,7 @@ fun AuthScreen(
     registeredAccountsCount: Int,
     isAuthSubmitting: Boolean,
     errorMessage: String?,
+    statusMessage: String?,
     onSelectCommuteMode: (CommuteMode) -> Unit,
     onLoginUmCredentials: (email: String, password: String) -> Unit,
     onRegisterUmAccount: (
@@ -89,6 +91,8 @@ fun AuthScreen(
         matricOrStaffId: String,
         facultyOrCollege: String
     ) -> Unit,
+    onResendVerification: (email: String, password: String) -> Unit,
+    onForgotPassword: (email: String) -> Unit,
     onContinueAsGuest: () -> Unit,
     onClearError: () -> Unit
 ) {
@@ -158,7 +162,7 @@ fun AuthScreen(
                             color = Color.White
                         )
                         Text(
-                            text = "PBKDF2-SHA256 Auth • Signed JWT Session ($registeredAccountsCount UM Accounts Ready)",
+                            text = "Firebase Email/Password • Verified UM accounts • $registeredAccountsCount local demo accounts",
                             style = MaterialTheme.typography.labelMedium,
                             color = Color(0xFFCBD5E1)
                         )
@@ -208,7 +212,7 @@ fun AuthScreen(
                     if (selectedTab == 0) {
                         // Quick Demo Credential Fillers for Live Presentation
                         Text(
-                            text = "PRE-SEEDED PBKDF2 DEMO ACCOUNTS (TAP TO FILL):",
+                            text = "LOCAL DEMO ACCOUNTS (TAP TO FILL):",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -240,6 +244,11 @@ fun AuthScreen(
                                 label = { Text("Staff: Dr. Farah (Eng)") }
                             )
                         }
+                        Text(
+                            text = "Demo accounts stay on this device and are read-only. Use your own UM email to access Firebase.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                         Spacer(modifier = Modifier.height(8.dp))
                     } else {
                         OutlinedTextField(
@@ -377,6 +386,22 @@ fun AuthScreen(
                         )
                     }
 
+                    if (selectedTab == 0) {
+                        Row(
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            TextButton(
+                                onClick = { onForgotPassword(email) },
+                                enabled = !isAuthSubmitting
+                            ) { Text("Forgot password?") }
+                            TextButton(
+                                onClick = { onResendVerification(email, password) },
+                                enabled = !isAuthSubmitting
+                            ) { Text("Resend verification") }
+                        }
+                    }
+
                     if (!errorMessage.isNullOrBlank()) {
                         Spacer(modifier = Modifier.height(10.dp))
                         Surface(
@@ -428,11 +453,19 @@ fun AuthScreen(
                         }
                         Text(
                             text = if (selectedTab == 0) {
-                                "Authenticate UM Siswa / Staff Account"
+                                "Sign in with UM Firebase account"
                             } else {
-                                "Register & Hash UM Account (PBKDF2)"
+                                "Create account and send verification email"
                             },
                             style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                    if (!statusMessage.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = statusMessage,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary
                         )
                     }
                 }
@@ -454,7 +487,7 @@ fun AuthScreen(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "Visiting UM or caught in heavy rain? Enter immediately with an ephemeral Guest session, full offline map & emergency dialers.",
+                        text = "Visiting UM or caught in heavy rain? Enter with a local read-only guest session, campus map & emergency dialers.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

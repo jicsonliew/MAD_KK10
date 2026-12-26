@@ -1,10 +1,14 @@
 package my.edu.um.floodwatch
 
 import android.app.Application
+import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.FirebaseFirestore
 import my.edu.um.floodwatch.ai.FloodAiEngine
 import my.edu.um.floodwatch.data.auth.SessionTokenManager
 import my.edu.um.floodwatch.data.local.FloodWatchDatabase
 import my.edu.um.floodwatch.data.remote.ConnectivityObserver
+import my.edu.um.floodwatch.data.remote.FirebaseDataSource
 import my.edu.um.floodwatch.data.remote.NetworkModule
 import my.edu.um.floodwatch.data.repository.AuthRepository
 import my.edu.um.floodwatch.data.repository.FloodNotificationHelper
@@ -20,16 +24,19 @@ class FloodWatchApplication : Application() {
         val database = FloodWatchDatabase.getInstance(this)
         val connectivityObserver = ConnectivityObserver(this)
         val sessionTokenManager = SessionTokenManager(this)
-        val remoteBackendApi = NetworkModule.createBackendApiOrNull {
-            sessionTokenManager.currentValidBearerToken()
-        }
+        val firebaseDataSource = runCatching {
+            val app = FirebaseApp.initializeApp(this) ?: FirebaseApp.getInstance()
+            FirebaseDataSource(
+                auth = FirebaseAuth.getInstance(app),
+                firestore = FirebaseFirestore.getInstance(app)
+            )
+        }.getOrNull()
         val authRepository = AuthRepository(
             userAccountDao = database.userAccountDao(),
             userProfileDao = database.userProfileDao(),
-            pendingSyncDao = database.pendingSyncDao(),
             sessionTokenManager = sessionTokenManager,
             connectivityObserver = connectivityObserver,
-            remoteBackendApi = remoteBackendApi
+            firebase = firebaseDataSource
         )
         val aiEngine = FloodAiEngine(
             appContext = this,
@@ -40,7 +47,7 @@ class FloodWatchApplication : Application() {
         repository = FloodWatchRepository(
             database = database,
             weatherApi = NetworkModule.weatherApi,
-            remoteBackendApi = remoteBackendApi,
+            firebaseDataSource = firebaseDataSource,
             authRepository = authRepository,
             connectivityObserver = connectivityObserver,
             aiEngine = aiEngine,

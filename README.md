@@ -8,15 +8,13 @@
 
 ## 1. Key Capabilities (5 Modules × 3 Functional Requirements)
 
-### Module 1: User Authentication & Campus Profile (Cryptographic Backend)
+### Module 1: User Authentication & Campus Profile
 - **FR1.1 UM Authentication, Registration & Guest Access:**
-  - Real **PBKDF2-HMAC-SHA256** password hashing (65,536 iterations + 128-bit cryptographic salt, constant-time verification — zero plaintext passwords stored) + signed **HS256 JWT Bearer session tokens** persisted via `SessionTokenManager` and injected via OkHttp `AuthTokenInterceptor`.
-  - Pre-seeded demo UM accounts for instant grading verification:
-    - **Siswa Account:** `aiman.hakim@siswa.um.edu.my` / Password: `UmSiswa2026!` (Motorcycle profile, KK10/FSKTM subscriptions)
-    - **Staff Account:** `farah.nadia@um.edu.my` / Password: `UmStaff2026!` (Sedan profile, Engineering/KL Gate subscriptions)
-  - Full **Register UM ID** flow (validates `@siswa.um.edu.my` / `@um.edu.my`, Matric/Staff ID, password complexity, duplicate check), **Change Password** hash/token rotation in Profile, offline-first `sync_outbox` mutation queue, optional remote REST backend (`BACKEND_BASE_URL` in `local.properties`), and **One-Tap Guest Visitor Mode**.
+  - Firebase Email/Password registration and sign-in, UM student/staff email-domain checks, verification-email gating, resend cooldown, password reset, reauthenticated password changes, and sign-out.
+  - Guest and seeded demo sessions remain local and read-only. They are not Firebase accounts. Matric/staff IDs are profile fields and are not independently verified.
+  - Firebase Auth owns production credentials. Firestore stores the user's profile and preferences, never passwords or password hashes.
 - **FR1.2 Dynamic Commute Mode Thresholds:** Choose between `Pedestrian / Walking`, `Driving Car`, `Riding Motorcycle`, and `UM Shuttle Bus` to dynamically adjust water-depth safety thresholds across the Map, AI Advisor, and Detour Recommender.
-- **FR1.3 Subscribed Campus Zones Manager:** Subscribe to real-time push alerts for specific UM gates, faculties, hotspots, and residential colleges (`KK1–KK13`).
+- **FR1.3 Subscribed Campus Zones Manager:** Subscribe to local in-app alert updates for selected UM gates, faculties, hotspots, and residential colleges (`KK1–KK13`).
 
 ### Module 2: Interactive UM Flood Map & Gate Status
 - **FR2.1 Live Interactive UM Campus Map:** Pinch-to-zoom & pan custom Compose campus map of Universiti Malaya (Pantai Valley, Lingkungan Budi ring road, Tasik Varsiti, and all 4 gates: **KL Gate**, **PJ Gate**, **Damansara Gate**, **Gate 16**) that works offline without Google Maps API key crashes.
@@ -25,24 +23,25 @@
 
 ### Module 3: Crowdsourced Incident Reporting
 - **FR3.1 Camera & Gallery Incident Form:** Capture live photos via `FileProvider` camera, pick from gallery, or load an instant sample flood photo on emulators; tag UM campus location, hazard type (`Flood`, `Fallen Tree`, `Blocked Drain`, `Slow-Draining`), and estimated depth (`Puddle`, `Ankle-deep`, `Knee-deep`, `Impassable`).
-- **FR3.2 Real-Time Community Verification:** Every report supports **"Still Flooded (Upvote)"** and **"Mark Cleared"** actions that update report freshness and recalculate live map severity in Room.
+- **FR3.2 Real-Time Community Verification:** Each signed-in verified UM user has one changeable vote per report. Firestore vote counts recalculate whether a report is cleared and update shared map severity.
+- Reports and one-vote-per-UID documents synchronize through Cloud Firestore listeners. Reports contain no private email, matric/staff ID, or remote photo URL.
 - **FR3.3 Sortable Community Feed:** Sort verified campus reports by **Most Recent** or **Proximity / Subscribed Zone**, plus per-zone filtering.
 
 ### Module 4: AI Flood Verification & Smart Advisory
-- **FR4.1 AI Photo Verification (Computer Vision):** Calls **Gemini 2.5 Flash Vision** to verify genuine floodwater, estimate severity (`Puddle`, `Ankle-Deep`, `Impassable`), and display an anti-spam confidence badge. Automatically falls back to an on-device pixel-reflectance CV heuristic when offline or when no API key is set.
+- **FR4.1 AI Photo Verification (Computer Vision):** A configured Gemini response is labelled `GEMINI_API`; on-device image heuristics are labelled `LOCAL_HEURISTIC`. Reports without a readable photo are unverified at 0% confidence. Community-submitted reports do not claim trusted server-side AI verification.
 - **FR4.2 Smart Storm Summary & Q&A Chatbot (NLP):** Summarizes live campus reports and answers natural-language queries (e.g., *"Is KL Gate passable for a sedan right now?"* or *"Safest route from FSKTM to KK10?"*) grounded in live Room database state.
 - **FR4.3 30-Min Predictive Flood Risk Banner:** Combines Open-Meteo / simulated Pantai Valley rainfall intensity (`mm/hr`) with historical UM flood hotspots to display an early warning banner before water levels peak.
 
 ### Module 5: Safe Navigation & Emergency Alert
-- **FR5.1 Local Push Notifications (`NotificationChannel`):** Sends high-priority Android notifications when subscribed UM zones become `Unsafe`. Includes a **"Simulate 5 PM Storm Alert"** button in **Profile** for live presentation demos.
+- **FR5.1 Device-Local Notifications (`NotificationChannel`):** Sends Android notifications when subscribed UM zones become `Unsafe` while the app observes updates. Includes a **"Simulate 5 PM Storm Alert"** button in **Profile** for local presentation demos.
 - **FR5.2 Safe Detour Recommender:** Recommends safe alternative UM gates (e.g., **PJ Gate**) and sheltered elevated pedestrian walkways avoiding `Unsafe` zones.
 - **FR5.3 One-Tap Emergency Panel:** Direct `ACTION_DIAL` buttons for **UM Security (Pejabat Keselamatan UM: `03-7967 7070`)** and **JPPHB Maintenance (`03-7967 3200`)**, plus **Quick-Share Location Summary**.
 
 ---
 
 ## 2. Non-Functional Requirements (Built-In Proof)
-- **NFR 1 (`< 3000 ms` Performance):** Tap the `<3s` speed badge in the top app bar (or check the **Profile -> Live Presentation & NFR Verification Suite** card) to inspect measured Room bootstrap, map query, and feed load times in milliseconds.
-- **NFR 2 (Offline Resilience):** All 18 UM campus zones, verified incident reports, user profile settings, and emergency contacts are persisted in **Room Database** (`um_floodwatch_offline.db`). Toggle **Simulate Offline Mode** in **Profile** (or disable device Wi-Fi/cellular) to verify the automatic **Offline Mode Banner** and full offline functionality.
+- **NFR 1 (`< 3000 ms` Performance):** The benchmark reports Room initialization and local map/feed query durations, with a pass/fail indication for query time under three seconds. It does not measure Compose rendering.
+- **NFR 2 (Offline Resilience):** Campus zones, cached reports, profile preferences, and emergency contacts are persisted in **Room Database** (`um_floodwatch_offline.db`). Toggle **Simulate Offline Mode** in **Profile** (or disable device Wi-Fi/cellular) to verify the **Offline Mode Banner**, cached map/feed data, and queued report writes for a previously verified Firebase session.
 
 ---
 
@@ -74,7 +73,7 @@ app/src/main/java/my/edu/um/floodwatch/
 3. Allow Gradle sync to complete (`Min SDK 26`, `Target SDK 35`).
 
 ### Step 2: (Optional) Configure Google Gemini API Key
-The app runs **100% smoothly out-of-the-box without an API key** using its built-in pixel-level Computer Vision heuristic and Campus-Grounded NLP engine. To enable live **Google Gemini 2.5 Flash** multimodal photo verification and generative Q&A:
+The app falls back to its labelled local image heuristic and campus-grounded NLP when no Gemini key is configured. Reports with no readable photo remain unverified at 0% confidence. To enable live **Google Gemini 2.5 Flash** multimodal photo analysis and generative Q&A:
 
 1. Obtain an API key from [Google AI Studio](https://aistudio.google.com/).
 2. Open (or create) `local.properties` in the project root directory (`MAD_KK10/local.properties`).
@@ -92,3 +91,17 @@ The app runs **100% smoothly out-of-the-box without an API key** using its built
   ./gradlew assembleDebug testDebugUnitTest
   ```
   The compiled APK is output to `app/build/outputs/apk/debug/app-debug.apk`.
+
+### Step 4: Firebase setup
+This branch is configured for the new `umfloodwatch-kk10-261226-5f` Firebase project and the Android application ID `my.edu.um.floodwatch`. Firebase Auth Email/Password and a Singapore Firestore database are enabled for that project. The local `app/google-services.json` is intentionally ignored by Git. A teammate with access to the Firebase project should download its Android configuration file and place it at `app/google-services.json` before building.
+
+The shared data uses `users/{uid}` for private profiles, `campus_zones/{zoneId}` for public read-only reference data, `reports/{reportId}` for public report metadata, and `reports/{reportId}/votes/{uid}` for each user's changeable vote. Firestore listeners feed the repository and Room cache. Queued writes are marked synchronized only after Firestore confirms them.
+
+Run the Firestore rules tests after installing Node.js dependencies and Firebase CLI:
+
+```bash
+npm install
+npm run test:firestore-rules
+```
+
+The tests use only the local Firestore Emulator and a `demo-` project ID. They do not write to the production Firebase project. Photos remain on the submitting device because cloud photo storage is not configured. Local notifications are device-local and are not guaranteed remote background push notifications.

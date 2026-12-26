@@ -49,6 +49,21 @@ interface IncidentReportDao {
 
     @Query("UPDATE incident_reports SET syncStatus = :status WHERE id = :reportId")
     suspend fun updateReportSyncStatus(reportId: String, status: String)
+
+    @Query("DELETE FROM incident_reports WHERE isDemoData = 1")
+    suspend fun deleteDemoReports()
+}
+
+@Dao
+interface ReportVoteDao {
+    @Query("SELECT * FROM report_votes WHERE reportId = :reportId")
+    suspend fun getVotesForReport(reportId: String): List<ReportVoteEntity>
+
+    @Query("SELECT * FROM report_votes WHERE reportId = :reportId AND userId = :userId LIMIT 1")
+    suspend fun getVote(reportId: String, userId: String): ReportVoteEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertVote(vote: ReportVoteEntity)
 }
 
 @Dao

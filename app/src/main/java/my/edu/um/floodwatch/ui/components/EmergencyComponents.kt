@@ -410,7 +410,7 @@ fun PredictiveRiskBanner(
 }
 
 /**
- * NFR 1: Subtle Load-Time Benchmark Badge (< 3000ms verification for Week 12 presentation).
+ * Displays measured local database query time. It does not include Compose rendering.
  */
 @Composable
 fun BenchmarkStatusPill(
@@ -418,7 +418,7 @@ fun BenchmarkStatusPill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val totalMs = benchmark.mapRenderReadyMs + benchmark.feedQueryMs
+    val totalMs = benchmark.mapDataQueryMs + benchmark.feedQueryMs
     val passed = totalMs < 3000L
     Surface(
         color = if (passed) SafeGreenBg else CautionAmberBg,
@@ -438,7 +438,7 @@ fun BenchmarkStatusPill(
             )
             Spacer(modifier = Modifier.width(4.dp))
             Text(
-                text = "${totalMs}ms (<3s)",
+                text = "Room queries ${totalMs}ms",
                 style = MaterialTheme.typography.labelSmall,
                 color = if (passed) SafeGreenText else CautionAmberText
             )

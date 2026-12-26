@@ -1,0 +1,140 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isUmEmail() {
+      return signedIn()
+        && request.auth.token.email is string
+        && (request.auth.token.email.matches('^[^@]+@siswa[.]um[.]edu[.]my$')
+          || request.auth.token.email.matches('^[^@]+@um[.]edu[.]my$'));
+    }
+
+    function isVerifiedUmUser() {
+      return isUmEmail() && request.auth.token.email_verified == true;
+    }
+
+    function validRoleForEmail(role, email) {
+      return (email.matches('^[^@]+@siswa[.]um[.]edu[.]my$') && role == 'SISWA')
+        || (email.matches('^[^@]+@um[.]edu[.]my$') && role == 'STAFF');
+    }
+
+    match /users/{userId} {
+      allow read: if signedIn() && request.auth.uid == userId;
+
+      allow create: if signedIn()
+        && request.auth.uid == userId
+        && isUmEmail()
+        && request.resource.data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'matricOrStaffId', 'facultyOrCollege',
+          'role', 'commuteMode', 'subscribedZoneIds', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.keys().hasAll([
+          'uid', 'email', 'displayName', 'matricOrStaffId', 'facultyOrCollege',
+          'role', 'commuteMode', 'subscribedZoneIds', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.uid == userId
+        && request.resource.data.email == request.auth.token.email
+        && validRoleForEmail(request.resource.data.role, request.auth.token.email)
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() >= 2
+        && request.resource.data.displayName.size() <= 80
+        && request.resource.data.matricOrStaffId is string
+        && request.resource.data.matricOrStaffId.size() <= 40
+        && request.resource.data.facultyOrCollege is string
+        && request.resource.data.facultyOrCollege.size() <= 100
+        && request.resource.data.commuteMode in ['PEDESTRIAN', 'CAR_SEDAN', 'MOTORCYCLE', 'SHUTTLE_BUS']
+        && request.resource.data.subscribedZoneIds is list
+        && request.resource.data.subscribedZoneIds.size() <= 40
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.updatedAt is timestamp;
+
+      allow update: if signedIn()
+        && request.auth.uid == userId
+        && isUmEmail()
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.matricOrStaffId == resource.data.matricOrStaffId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'displayName', 'facultyOrCollege', 'commuteMode', 'subscribedZoneIds', 'updatedAt'
+        ])
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() >= 2
+        && request.resource.data.displayName.size() <= 80
+        && request.resource.data.facultyOrCollege is string
+        && request.resource.data.facultyOrCollege.size() <= 100
+        && request.resource.data.commuteMode in ['PEDESTRIAN', 'CAR_SEDAN', 'MOTORCYCLE', 'SHUTTLE_BUS']
+        && request.resource.data.subscribedZoneIds is list
+        && request.resource.data.subscribedZoneIds.size() <= 40
+        && request.resource.data.updatedAt is timestamp;
+
+      allow delete: if false;
+    }
+
+    match /campus_zones/{zoneId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /reports/{reportId} {
+      allow read: if true;
+      allow create: if isVerifiedUmUser()
+        && request.resource.data.keys().hasOnly([
+          'reportId', 'zoneId', 'zoneName', 'reporterUid', 'reporterName', 'reporterBadge',
+          'hazardType', 'waterDepthLevel', 'estimatedDepthCm', 'severity', 'description',
+          'photoAvailable', 'photoIsDeviceLocal', 'aiVerified', 'aiVerificationSource', 'aiConfidencePercent',
+          'aiVerificationSummary', 'createdAt', 'lastVerifiedAt'
+        ])
+        && request.resource.data.keys().hasAll([
+          'reportId', 'zoneId', 'zoneName', 'reporterUid', 'reporterName', 'reporterBadge',
+          'hazardType', 'waterDepthLevel', 'estimatedDepthCm', 'severity', 'description',
+          'photoAvailable', 'photoIsDeviceLocal', 'aiVerified', 'aiVerificationSource', 'aiConfidencePercent',
+          'aiVerificationSummary', 'createdAt', 'lastVerifiedAt'
+        ])
+        && request.resource.data.reportId == reportId
+        && request.resource.data.zoneId is string
+        && request.resource.data.zoneId.size() <= 80
+        && request.resource.data.zoneName is string
+        && request.resource.data.zoneName.size() <= 100
+        && request.resource.data.reporterUid == request.auth.uid
+        && request.resource.data.reporterName is string
+        && request.resource.data.reporterName.size() >= 2
+        && request.resource.data.reporterName.size() <= 80
+        && request.resource.data.reporterBadge is string
+        && request.resource.data.reporterBadge.size() <= 80
+        && request.resource.data.hazardType in ['FLOOD', 'FALLEN_TREE', 'BLOCKED_DRAIN', 'SLOW_DRAINING']
+        && request.resource.data.waterDepthLevel in ['PUDDLE', 'ANKLE_DEEP', 'KNEE_DEEP', 'IMPASSABLE']
+        && request.resource.data.estimatedDepthCm is int
+        && request.resource.data.estimatedDepthCm >= 0
+        && request.resource.data.estimatedDepthCm <= 200
+        && request.resource.data.severity in ['SAFE', 'CAUTION', 'UNSAFE']
+        && request.resource.data.description is string
+        && request.resource.data.description.size() <= 500
+        && request.resource.data.photoAvailable == false
+        && request.resource.data.photoIsDeviceLocal is bool
+        && request.resource.data.aiVerified == false
+        && request.resource.data.aiVerificationSource == 'UNVERIFIED'
+        && request.resource.data.aiConfidencePercent == 0
+        && request.resource.data.aiVerificationSummary == 'No server-side AI verification is configured.'
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.lastVerifiedAt is timestamp;
+
+      allow update, delete: if false;
+
+      match /votes/{userId} {
+        allow read: if true;
+        allow create, update: if isVerifiedUmUser()
+          && request.auth.uid == userId
+          && request.resource.data.keys().hasOnly(['userId', 'voteType', 'updatedAt'])
+          && request.resource.data.keys().hasAll(['userId', 'voteType', 'updatedAt'])
+          && request.resource.data.userId == userId
+          && request.resource.data.voteType in ['STILL_FLOODED', 'CLEAR']
+          && request.resource.data.updatedAt is timestamp;
+        allow delete: if false;
+      }
+    }
+  }
+}

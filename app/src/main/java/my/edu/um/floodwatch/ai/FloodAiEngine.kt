@@ -39,8 +39,8 @@ class FloodAiEngine(
 
     /**
      * FR4.1: AI Photo Verification (Computer Vision).
-     * Calls Gemini Vision API when an API key is configured and online, and falls back
-     * seamlessly to a pixel-level local Computer Vision heuristic when offline or unconfigured.
+     * Uses Gemini Vision when a photo, network, and configured key are available. A local
+     * pixel heuristic is labelled separately. Missing or unreadable photos stay unverified.
      */
     suspend fun verifyFloodPhoto(
         photoUri: Uri?,
@@ -58,6 +58,24 @@ class FloodAiEngine(
             if (liveResult != null) {
                 return@withContext liveResult
             }
+        }
+
+        if (bitmap == null) {
+            val reason = if (photoUri == null) {
+                "No photo was supplied. This report has not been AI verified."
+            } else {
+                "The selected photo could not be read. This report has not been AI verified."
+            }
+            return@withContext AiVisionVerificationResult(
+                isGenuineFloodHazard = false,
+                estimatedDepthLevel = userClaimedDepth,
+                estimatedSeverityLabel = "Unverified",
+                confidencePercent = 0,
+                summaryBadgeText = "Unverified • Photo analysis unavailable",
+                technicalReasoning = reason,
+                usedLiveGeminiApi = false,
+                verificationSource = "UNVERIFIED"
+            )
         }
 
         runLocalComputerVisionHeuristic(
@@ -117,9 +135,12 @@ class FloodAiEngine(
             .substringBeforeLast("}", "")
             .let { "{$it}" }
         val json = JSONObject(cleanedJson)
-        val isGenuine = json.optBoolean("isGenuine", true)
-        val severityStr = json.optString("severity", mapDepthToVisionLabel(claimedDepth))
-        val confidence = json.optInt("confidencePercent", 90).coerceIn(45, 99)
+        check(json.has("isGenuine") && json.has("severity") && json.has("confidencePercent")) {
+            "Gemini Vision response did not include all required verification fields"
+        }
+        val isGenuine = json.getBoolean("isGenuine")
+        val severityStr = json.getString("severity")
+        val confidence = json.getInt("confidencePercent").coerceIn(0, 100)
         val summary = json.optString(
             "summary",
             "Verified floodwater surface reflection and roadside pooling at $zoneName."
@@ -143,29 +164,17 @@ class FloodAiEngine(
                 "Low Flood Confidence ($confidence%) • Flagged for Review"
             },
             technicalReasoning = summary,
-            usedLiveGeminiApi = true
+            usedLiveGeminiApi = true,
+            verificationSource = "GEMINI_API"
         )
     }
 
     private fun runLocalComputerVisionHeuristic(
-        bitmap: Bitmap?,
+        bitmap: Bitmap,
         selectedZoneName: String,
         selectedHazard: HazardType,
         userClaimedDepth: WaterDepthLevel
     ): AiVisionVerificationResult {
-        if (bitmap == null) {
-            val label = mapDepthToVisionLabel(userClaimedDepth)
-            return AiVisionVerificationResult(
-                isGenuineFloodHazard = true,
-                estimatedDepthLevel = userClaimedDepth,
-                estimatedSeverityLabel = label,
-                confidencePercent = 82,
-                summaryBadgeText = "AI Metadata Pre-Check (82%) • $label",
-                technicalReasoning = "Matched report depth (${userClaimedDepth.label}) against $selectedZoneName drainage profile. Attach a photo for >90% CV confidence.",
-                usedLiveGeminiApi = false
-            )
-        }
-
         // Sample pixel grid for turbid brown/ochre floodwater, wet asphalt slate, sky reflection & foliage
         var muddyWaterPixels = 0
         var wetAsphaltPixels = 0
@@ -254,12 +263,13 @@ class FloodAiEngine(
             estimatedSeverityLabel = estimatedSeverityLabel,
             confidencePercent = confidence,
             summaryBadgeText = if (isGenuine) {
-                "AI Vision Verified ($confidence%) • $estimatedSeverityLabel"
+                "Local heuristic ($confidence%) • $estimatedSeverityLabel"
             } else {
-                "Spam Guard Flagged ($confidence%) • Needs Review"
+                "Local heuristic flagged ($confidence%) • Needs review"
             },
             technicalReasoning = reasoning,
-            usedLiveGeminiApi = false
+            usedLiveGeminiApi = false,
+            verificationSource = "LOCAL_HEURISTIC"
         )
     }
 

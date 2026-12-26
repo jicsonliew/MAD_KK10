@@ -7,7 +7,11 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.withContext
 import my.edu.um.floodwatch.ai.FloodAiEngine
 import my.edu.um.floodwatch.data.local.CampusZoneEntity
@@ -15,12 +19,11 @@ import my.edu.um.floodwatch.data.local.EmergencyContactEntity
 import my.edu.um.floodwatch.data.local.FloodWatchDatabase
 import my.edu.um.floodwatch.data.local.IncidentReportEntity
 import my.edu.um.floodwatch.data.local.PendingSyncEntity
+import my.edu.um.floodwatch.data.local.ReportVoteEntity
 import my.edu.um.floodwatch.data.local.UmSeedData
 import my.edu.um.floodwatch.data.local.UserProfileEntity
-import my.edu.um.floodwatch.data.remote.BackendSyncBatchRequest
-import my.edu.um.floodwatch.data.remote.BackendSyncOperationDto
 import my.edu.um.floodwatch.data.remote.ConnectivityObserver
-import my.edu.um.floodwatch.data.remote.FloodBackendApiService
+import my.edu.um.floodwatch.data.remote.FirebaseDataSource
 import my.edu.um.floodwatch.data.remote.OpenMeteoApiService
 import my.edu.um.floodwatch.domain.model.AiVisionVerificationResult
 import my.edu.um.floodwatch.domain.model.BenchmarkTelemetry
@@ -39,21 +42,37 @@ import org.json.JSONObject
 import java.util.UUID
 import kotlin.math.max
 
+internal fun chooseConfirmedSafeGate(
+    targetZone: CampusZone,
+    allZones: List<CampusZone>,
+    commuteMode: CommuteMode
+): CampusZone? {
+    val safeGates = allZones.filter {
+        it.category == ZoneCategory.GATE && it.effectiveSeverity(commuteMode) == HazardSeverity.SAFE
+    }
+    return safeGates.firstOrNull { it.id == targetZone.recommendedDetourZoneId } ?: safeGates.firstOrNull()
+}
+
 class FloodWatchRepository(
     private val database: FloodWatchDatabase,
     private val weatherApi: OpenMeteoApiService,
-    private val remoteBackendApi: FloodBackendApiService?,
+    private val firebaseDataSource: FirebaseDataSource?,
     val authRepository: AuthRepository,
     val connectivityObserver: ConnectivityObserver,
     val aiEngine: FloodAiEngine,
     val notificationHelper: FloodNotificationHelper
 ) {
+    companion object {
+        private const val CLEAR_VOTE_THRESHOLD = 3
+    }
+
     private val zoneDao = database.campusZoneDao()
     private val reportDao = database.incidentReportDao()
     private val contactDao = database.emergencyContactDao()
     private val accountDao = database.userAccountDao()
     private val profileDao = database.userProfileDao()
     private val pendingSyncDao = database.pendingSyncDao()
+    private val reportVoteDao = database.reportVoteDao()
 
     private val _benchmark = MutableStateFlow(BenchmarkTelemetry())
     val benchmark: StateFlow<BenchmarkTelemetry> = _benchmark.asStateFlow()
@@ -61,12 +80,41 @@ class FloodWatchRepository(
     private val _rainfallMmPerHr = MutableStateFlow(22.0)
     val rainfallMmPerHr: StateFlow<Double> = _rainfallMmPerHr.asStateFlow()
 
-    val zonesFlow: Flow<List<CampusZone>> = zoneDao.observeAllZones().map { entities ->
-        entities.map { it.toDomain() }
+    private val remoteReportsFlow: Flow<List<IncidentReport>> = firebaseDataSource
+        ?.observeReports()
+        ?.onEach { reports ->
+            if (reports.isNotEmpty()) {
+                reportDao.upsertReports(reports.map(IncidentReportEntity::fromDomain))
+            }
+        }
+        ?.catch { emit(emptyList()) }
+        ?: flowOf(emptyList())
+
+    val reportsFlow: Flow<List<IncidentReport>> = combine(
+        reportDao.observeAllReports(),
+        remoteReportsFlow
+    ) { local, remote ->
+        val remoteById = remote.associateBy(IncidentReport::id)
+        (local.map { it.toDomain() }.filterNot { it.id in remoteById } + remote)
+            .sortedWith(compareBy<IncidentReport> { it.isCleared }.thenByDescending { it.lastVerifiedEpochMs })
     }
 
-    val reportsFlow: Flow<List<IncidentReport>> = reportDao.observeAllReports().map { entities ->
-        entities.map { it.toDomain() }
+    val zonesFlow: Flow<List<CampusZone>> = combine(
+        zoneDao.observeAllZones().map { entities -> entities.map { it.toDomain() } },
+        reportsFlow
+    ) { baseZones, reports ->
+        baseZones.map { zone ->
+            val activeReport = reports.asSequence()
+                .filter { it.zoneId == zone.id && !it.isCleared && !it.isDemoData }
+                .maxByOrNull { it.estimatedDepthCm }
+            if (activeReport == null) zone else zone.copy(
+                baseSeverity = maxOf(zone.baseSeverity, activeReport.severity),
+                waterDepthCm = max(zone.waterDepthCm, activeReport.estimatedDepthCm),
+                activeHazardType = activeReport.hazardType,
+                advisoryNote = activeReport.description,
+                lastUpdatedEpochMs = max(zone.lastUpdatedEpochMs, activeReport.lastVerifiedEpochMs)
+            )
+        }
     }
 
     val contactsFlow: Flow<List<EmergencyContact>> = contactDao.observeContacts().map { entities ->
@@ -79,17 +127,28 @@ class FloodWatchRepository(
 
     val pendingSyncCountFlow: Flow<Int> = pendingSyncDao.observePendingCount()
 
-    /**
-     * NFR 1 & NFR 2: Fast asynchronous Room bootstrap + pre-seeding + PBKDF2 account store init (< 3000ms).
-     */
+    /** Measures Room bootstrap and separate local database reads. It does not measure Compose rendering. */
     suspend fun initializeAndMeasureStartup() = withContext(Dispatchers.IO) {
         val t0 = SystemClock.elapsedRealtime()
 
         if (zoneDao.countZones() == 0) {
             zoneDao.upsertZones(UmSeedData.defaultZones().map(CampusZoneEntity::fromDomain))
         }
-        if (reportDao.countReports() == 0) {
-            reportDao.upsertReports(UmSeedData.defaultReports().map(IncidentReportEntity::fromDomain))
+        if (reportDao.countReports() == 0 && firebaseDataSource == null) {
+            reportDao.upsertReports(
+                UmSeedData.defaultReports().map {
+                    IncidentReportEntity.fromDomain(
+                        it.copy(isDemoData = true, syncStatus = "DEMO", aiVerificationSource = "DEMO_DATA")
+                    )
+                }
+            )
+        } else if (reportDao.countReports() > 0) {
+            val oldSeededReports = reportDao.getAllReportsOnce().filter {
+                it.photoUri?.startsWith("preset://") == true
+            }
+            oldSeededReports.forEach { old ->
+                reportDao.upsertReport(old.copy(isDemoData = true, syncStatus = "DEMO", aiVerificationSource = "DEMO_DATA"))
+            }
         }
         if (contactDao.countContacts() == 0) {
             contactDao.upsertContacts(
@@ -107,8 +166,8 @@ class FloodWatchRepository(
         val pendingJobs = pendingSyncDao.getPendingOperations().size
 
         _benchmark.value = BenchmarkTelemetry(
-            startupRoomLoadMs = max(1L, tRoomReady - t0),
-            mapRenderReadyMs = max(1L, tMapReady - t0),
+            startupInitializationMs = max(1L, tRoomReady - t0),
+            mapDataQueryMs = max(1L, tMapReady - tRoomReady),
             feedQueryMs = max(1L, tFeedReady - tMapReady),
             cachedZonesCount = zones.size,
             cachedReportsCount = reports.size,
@@ -138,45 +197,52 @@ class FloodWatchRepository(
     }
 
     suspend fun flushPendingSyncQueue(): Int = withContext(Dispatchers.IO) {
-        if (!connectivityObserver.isEffectivelyOnline()) return@withContext 0
+        if (!connectivityObserver.isEffectivelyOnline() || firebaseDataSource == null) return@withContext 0
         val pending = pendingSyncDao.getPendingOperations()
         if (pending.isEmpty()) return@withContext 0
-
         val now = System.currentTimeMillis()
-        val syncedIds = if (remoteBackendApi != null) {
-            runCatching {
-                val res = remoteBackendApi.syncBatch(
-                    BackendSyncBatchRequest(
-                        operations = pending.map {
-                            BackendSyncOperationDto(
-                                operationId = it.operationId,
-                                operationType = it.operationType,
-                                entityId = it.entityId,
-                                actorUserId = it.actorUserId,
-                                payloadJson = it.payloadJson,
-                                createdAtEpochMs = it.createdAtEpochMs
-                            )
-                        }
-                    )
-                )
-                res.syncedOperationIds
-            }.getOrDefault(pending.map { it.operationId })
-        } else {
-            pending.map { it.operationId }
-        }
-
-        if (syncedIds.isNotEmpty()) {
-            pendingSyncDao.markSynced(syncedIds, now)
-            pending.filter { it.operationType == "SUBMIT_REPORT" && syncedIds.contains(it.operationId) }
-                .forEach { op ->
-                    reportDao.updateReportSyncStatus(op.entityId, "SYNCED")
+        var syncedCount = 0
+        for (operation in pending) {
+            if (firebaseDataSource.currentUser?.uid != operation.actorUserId || !firebaseDataSource.isVerifiedEligibleUser()) {
+                continue
+            }
+            val wasUploaded = runCatching {
+                when (operation.operationType) {
+                    "SUBMIT_REPORT" -> {
+                        val report = reportDao.getReportById(operation.entityId)?.toDomain()
+                            ?: return@runCatching false
+                        if (report.isDemoData) return@runCatching false
+                        firebaseDataSource.createReport(report, operation.actorUserId)
+                        reportDao.updateReportSyncStatus(report.id, "SYNCED")
+                        true
+                    }
+                    "CAST_VOTE" -> {
+                        val voteType = JSONObject(operation.payloadJson).optString("voteType")
+                        if (voteType !in setOf("STILL_FLOODED", "CLEAR")) return@runCatching false
+                        firebaseDataSource.castVote(operation.entityId, operation.actorUserId, voteType)
+                        true
+                    }
+                    "UPDATE_PROFILE" -> {
+                        val payload = JSONObject(operation.payloadJson)
+                        val commuteMode = CommuteMode.valueOf(payload.getString("commuteMode"))
+                        val subscribed = payload.getString("subscribedZoneIds")
+                            .split(",").map(String::trim).filter(String::isNotBlank).toSet()
+                        firebaseDataSource.updatePreferences(operation.actorUserId, commuteMode, subscribed)
+                        true
+                    }
+                    else -> false
                 }
+            }.getOrDefault(false)
+            if (wasUploaded) {
+                pendingSyncDao.markSynced(listOf(operation.operationId), now)
+                syncedCount++
+            }
         }
         _benchmark.value = _benchmark.value.copy(
             pendingSyncJobsCount = pendingSyncDao.getPendingOperations().size,
             lastSyncEpochMs = now
         )
-        syncedIds.size
+        syncedCount
     }
 
     fun setSimulatedRainfall(mmPerHour: Double) {
@@ -194,12 +260,7 @@ class FloodWatchRepository(
             commuteMode = updated.commuteMode,
             subscribedZoneIds = updated.subscribedZoneIds
         )
-        recordSyncOperation(
-            type = "UPDATE_COMMUTE_MODE",
-            entityId = updated.userId,
-            actorUserId = updated.userId,
-            payload = JSONObject().put("commuteMode", mode.name)
-        )
+        recordProfileSync(updated)
     }
 
     suspend fun toggleZoneSubscription(zoneId: String) = withContext(Dispatchers.IO) {
@@ -215,12 +276,7 @@ class FloodWatchRepository(
             commuteMode = updated.commuteMode,
             subscribedZoneIds = updated.subscribedZoneIds
         )
-        recordSyncOperation(
-            type = "UPDATE_SUBSCRIPTIONS",
-            entityId = updated.userId,
-            actorUserId = updated.userId,
-            payload = JSONObject().put("subscribedZones", updatedSet.joinToString(","))
-        )
+        recordProfileSync(updated)
     }
 
     // === MODULE 3 & 4: Crowdsourced Reporting + AI Vision + Community Verification ===
@@ -232,6 +288,13 @@ class FloodWatchRepository(
         photoUri: Uri?,
         precomputedAiResult: AiVisionVerificationResult?
     ): IncidentReport = withContext(Dispatchers.IO) {
+        val session = authRepository.activeSessionFlow.value
+        val firebaseUser = firebaseDataSource?.currentUser
+        check(
+            session?.isFirebaseUser == true && session.isEmailVerified &&
+                firebaseUser?.uid == session.userId && firebaseDataSource.isVerifiedEligibleUser()
+        ) { "Only signed-in, email-verified UM users can publish shared reports. Guest and demo mode are read-only." }
+
         val now = System.currentTimeMillis()
         val zone = zoneDao.getZoneById(zoneId)?.toDomain()
             ?: UmSeedData.defaultZones(now).first()
@@ -269,7 +332,7 @@ class FloodWatchRepository(
         }
 
         val reportId = "rep_${UUID.randomUUID().toString().take(8)}"
-        val syncState = if (isOnline) "SYNCED" else "QUEUED_OFFLINE"
+        val syncState = if (isOnline) "PENDING" else "QUEUED_OFFLINE"
 
         val report = IncidentReport(
             id = reportId,
@@ -289,153 +352,125 @@ class FloodWatchRepository(
             upvotesStillFlooded = 1,
             clearVotes = 0,
             isCleared = false,
-            aiVerified = aiResult.isGenuineFloodHazard,
+            aiVerified = aiResult.isGenuineFloodHazard && aiResult.usedLiveGeminiApi,
             aiEstimatedSeverityLabel = aiResult.estimatedSeverityLabel,
             aiConfidencePercent = aiResult.confidencePercent,
             aiVerificationSummary = aiResult.technicalReasoning,
             createdAtEpochMs = now,
             lastVerifiedEpochMs = now,
-            syncStatus = syncState
+            syncStatus = syncState,
+            aiVerificationSource = aiResult.verificationSource,
+            photoIsDeviceLocal = photoUri != null,
+            isDemoData = false
         )
         reportDao.upsertReport(IncidentReportEntity.fromDomain(report))
-
+        reportVoteDao.upsertVote(
+            ReportVoteEntity(report.id, profile.userId, "STILL_FLOODED", now)
+        )
         recordSyncOperation(
             type = "SUBMIT_REPORT",
             entityId = report.id,
             actorUserId = profile.userId,
-            payload = JSONObject()
-                .put("zoneId", report.zoneId)
-                .put("hazardType", report.hazardType.name)
-                .put("depthCm", report.estimatedDepthCm)
-                .put("aiConfidence", report.aiConfidencePercent)
+            payload = JSONObject(),
+            operationId = "report_${report.id}"
         )
-
-        if (aiResult.isGenuineFloodHazard && resolvedDepthCm >= zone.waterDepthCm) {
-            val previousSeverity = zone.baseSeverity
-            val updatedZone = zone.copy(
-                baseSeverity = maxOf(zone.baseSeverity, severity),
-                waterDepthCm = max(zone.waterDepthCm, resolvedDepthCm),
-                activeHazardType = hazardType,
-                advisoryNote = report.description,
-                lastUpdatedEpochMs = now
-            )
-            zoneDao.upsertZone(CampusZoneEntity.fromDomain(updatedZone))
-
-            if (previousSeverity != HazardSeverity.UNSAFE &&
-                updatedZone.baseSeverity == HazardSeverity.UNSAFE &&
-                profile.subscribedZoneIds.contains(updatedZone.id)
-            ) {
-                notificationHelper.sendUnsafeZoneAlert(listOf(updatedZone))
-            }
-        }
+        recordSyncOperation(
+            type = "CAST_VOTE",
+            entityId = report.id,
+            actorUserId = profile.userId,
+            payload = JSONObject().put("voteType", "STILL_FLOODED"),
+            operationId = "vote_${report.id}_${profile.userId}"
+        )
 
         _benchmark.value = _benchmark.value.copy(
             cachedReportsCount = reportDao.countReports(),
             pendingSyncJobsCount = pendingSyncDao.getPendingOperations().size,
             lastSyncEpochMs = now
         )
-        report
+        reportDao.getReportById(report.id)?.toDomain() ?: report
     }
 
-    suspend fun upvoteStillFlooded(reportId: String) = withContext(Dispatchers.IO) {
-        val existing = reportDao.getReportById(reportId)?.toDomain() ?: return@withContext
-        val profile = profileDao.getProfileOnce()?.toDomain() ?: UmSeedData.defaultUserProfile()
+    suspend fun upvoteStillFlooded(reportId: String): Boolean = castVote(reportId, "STILL_FLOODED")
+
+    suspend fun markReportAsCleared(reportId: String): Boolean = castVote(reportId, "CLEAR")
+
+    private suspend fun castVote(reportId: String, voteType: String): Boolean = withContext(Dispatchers.IO) {
+        val session = authRepository.activeSessionFlow.value ?: return@withContext false
+        if (!session.isFirebaseUser || !session.isEmailVerified || firebaseDataSource?.isVerifiedEligibleUser() != true) {
+            return@withContext false
+        }
+        val existing = reportDao.getReportById(reportId)?.toDomain() ?: return@withContext false
+        if (existing.isDemoData) return@withContext false
+        val profile = profileDao.getProfileOnce()?.toDomain() ?: return@withContext false
+        val userId = session.userId
         val now = System.currentTimeMillis()
-        val updated = existing.copy(
-            upvotesStillFlooded = existing.upvotesStillFlooded + 1,
-            isCleared = false,
-            lastVerifiedEpochMs = now
-        )
-        reportDao.upsertReport(IncidentReportEntity.fromDomain(updated))
-
-        recordSyncOperation(
-            type = "UPVOTE_REPORT",
-            entityId = reportId,
-            actorUserId = profile.userId,
-            payload = JSONObject().put("upvotes", updated.upvotesStillFlooded)
-        )
-
-        zoneDao.getZoneById(existing.zoneId)?.toDomain()?.let { zone ->
-            zoneDao.upsertZone(
-                CampusZoneEntity.fromDomain(
-                    zone.copy(
-                        baseSeverity = maxOf(zone.baseSeverity, existing.severity),
-                        waterDepthCm = max(zone.waterDepthCm, existing.estimatedDepthCm),
-                        activeHazardType = existing.hazardType,
-                        lastUpdatedEpochMs = now
-                    )
+        val previousVote = reportVoteDao.getVote(reportId, userId)?.voteType
+        var stillFloodedCount = existing.upvotesStillFlooded
+        var clearCount = existing.clearVotes
+        if (previousVote == "STILL_FLOODED") stillFloodedCount = (stillFloodedCount - 1).coerceAtLeast(0)
+        if (previousVote == "CLEAR") clearCount = (clearCount - 1).coerceAtLeast(0)
+        if (voteType == "STILL_FLOODED") stillFloodedCount++ else clearCount++
+        reportVoteDao.upsertVote(ReportVoteEntity(reportId, userId, voteType, now))
+        reportDao.upsertReport(
+            IncidentReportEntity.fromDomain(
+                existing.copy(
+                    upvotesStillFlooded = stillFloodedCount,
+                    clearVotes = clearCount,
+                    isCleared = clearCount >= CLEAR_VOTE_THRESHOLD && clearCount > stillFloodedCount,
+                    lastVerifiedEpochMs = now
                 )
             )
-        }
-    }
-
-    suspend fun markReportAsCleared(reportId: String) = withContext(Dispatchers.IO) {
-        val existing = reportDao.getReportById(reportId)?.toDomain() ?: return@withContext
-        val profile = profileDao.getProfileOnce()?.toDomain() ?: UmSeedData.defaultUserProfile()
-        val now = System.currentTimeMillis()
-        val updated = existing.copy(
-            clearVotes = existing.clearVotes + 1,
-            isCleared = true,
-            lastVerifiedEpochMs = now
         )
-        reportDao.upsertReport(IncidentReportEntity.fromDomain(updated))
-
         recordSyncOperation(
-            type = "CLEAR_REPORT",
+            type = "CAST_VOTE",
             entityId = reportId,
-            actorUserId = profile.userId,
-            payload = JSONObject().put("isCleared", true)
+            actorUserId = userId,
+            payload = JSONObject().put("voteType", voteType),
+            operationId = "vote_${reportId}_$userId"
         )
-
-        val remainingInZone = reportDao.getAllReportsOnce()
-            .map { it.toDomain() }
-            .filter { it.zoneId == existing.zoneId && !it.isCleared }
-
-        zoneDao.getZoneById(existing.zoneId)?.toDomain()?.let { zone ->
-            val recalculatedZone = if (remainingInZone.isEmpty()) {
-                zone.copy(
-                    baseSeverity = HazardSeverity.SAFE,
-                    waterDepthCm = 3,
-                    activeHazardType = HazardType.NONE,
-                    advisoryNote = "Marked as CLEARED by UM community verification. Roadway draining normally.",
-                    lastUpdatedEpochMs = now
-                )
-            } else {
-                val worst = remainingInZone.maxBy { it.estimatedDepthCm }
-                zone.copy(
-                    baseSeverity = worst.severity,
-                    waterDepthCm = worst.estimatedDepthCm,
-                    activeHazardType = worst.hazardType,
-                    advisoryNote = worst.description,
-                    lastUpdatedEpochMs = now
-                )
-            }
-            zoneDao.upsertZone(CampusZoneEntity.fromDomain(recalculatedZone))
-        }
+        true
     }
 
     private suspend fun recordSyncOperation(
         type: String,
         entityId: String,
         actorUserId: String,
-        payload: JSONObject
+        payload: JSONObject,
+        operationId: String = "sync_${UUID.randomUUID().toString().take(10)}"
     ) {
+        val session = authRepository.activeSessionFlow.value
+        if (firebaseDataSource == null || session?.isFirebaseUser != true ||
+            !session.isEmailVerified || session.userId != actorUserId
+        ) return
         val now = System.currentTimeMillis()
         val online = connectivityObserver.isEffectivelyOnline()
         val op = PendingSyncEntity(
-            operationId = "sync_${UUID.randomUUID().toString().take(10)}",
+            operationId = operationId,
             operationType = type,
             entityId = entityId,
             actorUserId = actorUserId,
             payloadJson = payload.toString(),
-            status = if (online && remoteBackendApi == null) "SYNCED" else "PENDING",
+            status = "PENDING",
             createdAtEpochMs = now,
-            syncedAtEpochMs = if (online && remoteBackendApi == null) now else null
+            syncedAtEpochMs = null
         )
         pendingSyncDao.enqueueOperation(op)
-        if (online && remoteBackendApi != null) {
+        if (online) {
             flushPendingSyncQueue()
         }
+    }
+
+    private suspend fun recordProfileSync(profile: UserProfile) {
+        if (!profile.isLoggedIn || profile.role == UserRole.GUEST || profile.isDemoAccount) return
+        recordSyncOperation(
+            type = "UPDATE_PROFILE",
+            entityId = profile.userId,
+            actorUserId = profile.userId,
+            payload = JSONObject()
+                .put("commuteMode", profile.commuteMode.name)
+                .put("subscribedZoneIds", profile.subscribedZoneIds.joinToString(",")),
+            operationId = "profile_${profile.userId}"
+        )
     }
 
     // === MODULE 5: 5 PM Storm Alert Demo & Safe Detour Recommender ===
@@ -506,7 +541,11 @@ class FloodWatchRepository(
             aiConfidencePercent = 98,
             aiVerificationSummary = "Official UM Security + Gemini Storm Telemetry: Confirmed 42 cm flash flood.",
             createdAtEpochMs = now,
-            lastVerifiedEpochMs = now
+            lastVerifiedEpochMs = now,
+            syncStatus = "DEMO",
+            aiVerificationSource = "DEMO_DATA",
+            photoIsDeviceLocal = false,
+            isDemoData = true
         )
         reportDao.upsertReport(IncidentReportEntity.fromDomain(stormReport))
 
@@ -526,7 +565,14 @@ class FloodWatchRepository(
         val now = System.currentTimeMillis()
         _rainfallMmPerHr.value = 22.0
         zoneDao.upsertZones(UmSeedData.defaultZones(now).map(CampusZoneEntity::fromDomain))
-        reportDao.upsertReports(UmSeedData.defaultReports(now).map(IncidentReportEntity::fromDomain))
+        reportDao.deleteDemoReports()
+        reportDao.upsertReports(
+            UmSeedData.defaultReports(now).map {
+                IncidentReportEntity.fromDomain(
+                    it.copy(isDemoData = true, syncStatus = "DEMO", aiVerificationSource = "DEMO_DATA")
+                )
+            }
+        )
     }
 
     fun computeSafeDetour(
@@ -535,17 +581,7 @@ class FloodWatchRepository(
         commuteMode: CommuteMode
     ): DetourRecommendation {
         val severity = targetZone.effectiveSeverity(commuteMode)
-        val safeGates = allZones
-            .filter { it.category == ZoneCategory.GATE && it.effectiveSeverity(commuteMode) == HazardSeverity.SAFE }
-            .ifEmpty {
-                allZones.filter { it.category == ZoneCategory.GATE }
-                    .sortedBy { it.waterDepthCm }
-            }
-
-        val preferredAltGate = allZones.find {
-            it.id == targetZone.recommendedDetourZoneId &&
-                it.effectiveSeverity(commuteMode) != HazardSeverity.UNSAFE
-        } ?: safeGates.firstOrNull()
+        val preferredAltGate = chooseConfirmedSafeGate(targetZone, allZones, commuteMode)
 
         val unsafeNames = allZones
             .filter { it.effectiveSeverity(commuteMode) == HazardSeverity.UNSAFE }
@@ -572,27 +608,32 @@ class FloodWatchRepository(
             )
         }
 
-        val altGateLabel = preferredAltGate?.name ?: "PJ Gate (Jalan Universiti)"
+        val altGateLabel = preferredAltGate?.name
+        val noSafeGateInstruction = "No gate is currently confirmed SAFE for ${commuteMode.shortLabel}. Stay at an elevated safe campus location and wait for a new verified update."
         val instructions = when (commuteMode) {
             CommuteMode.PEDESTRIAN -> listOf(
                 "AVOID ground-level road crossing at ${targetZone.name} (${targetZone.waterDepthCm} cm, ${severity.shortLabel}).",
                 "Use UM Sheltered Walkway Spine: ${targetZone.shelteredRouteHint}",
-                "If exiting campus, board UM Shuttle Bus from elevated Main Library / KK12 stop toward $altGateLabel."
+                if (altGateLabel == null) noSafeGateInstruction
+                else "If exiting campus, board UM Shuttle Bus from elevated Main Library / KK12 stop toward $altGateLabel."
             )
             CommuteMode.MOTORCYCLE -> listOf(
                 "DO NOT ride through ${targetZone.name} (${targetZone.waterDepthCm} cm exceeds 14 cm motorcycle exhaust safety limit).",
                 "Turn onto the elevated western Lingkungan Budi loop (KK12 -> KK3/4/7 -> KK5/6).",
-                "Exit or enter safely via $altGateLabel (${preferredAltGate?.waterDepthCm ?: 2} cm, SAFE) — zero standing water."
+                if (preferredAltGate == null) noSafeGateInstruction
+                else "Exit or enter via $altGateLabel (${preferredAltGate.waterDepthCm} cm, SAFE)."
             )
             CommuteMode.CAR_SEDAN -> listOf(
                 "Avoid ${targetZone.name} (${targetZone.waterDepthCm} cm; ${targetZone.activeHazardType.label}) and bypass $unsafeNames.",
                 "Reroute clockwise along upper Lingkungan Budi ridge past FSKTM & KK5/KK6.",
-                "Use $altGateLabel (${preferredAltGate?.waterDepthCm ?: 2} cm, SAFE) for unobstructed vehicle exit to Jalan Universiti."
+                if (preferredAltGate == null) noSafeGateInstruction
+                else "Use $altGateLabel (${preferredAltGate.waterDepthCm} cm, SAFE) for exit to Jalan Universiti."
             )
             CommuteMode.SHUTTLE_BUS -> listOf(
                 "UM Shuttle route past ${targetZone.shortCode} (${targetZone.waterDepthCm} cm) subject to flood diversion.",
                 "Board at elevated UM Central / FSKTM / KK12 sheltered bays instead of lakeside stops.",
-                "Shuttle loop diverts via $altGateLabel avoiding $unsafeNames."
+                if (altGateLabel == null) noSafeGateInstruction
+                else "Shuttle loop diverts via $altGateLabel avoiding $unsafeNames."
             )
         }
 
